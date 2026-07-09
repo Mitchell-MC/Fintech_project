@@ -1,0 +1,33 @@
+{
+  "model_version": "fraud-xgb-v1",
+  "feature_columns": [
+    "amount",
+    "amount_zscore",
+    "velocity_count_10min",
+    "geo_velocity_kmh",
+    "is_new_device",
+    "hour_sin",
+    "hour_cos",
+    "channel_is_cnp"
+  ],
+  "alert_threshold": 0.75,
+  "metrics": {
+    "precision_at_threshold": 0.9732142857142857,
+    "recall_at_threshold": 0.9646017699115044,
+    "f1_at_threshold": 0.9688888888888889,
+    "roc_auc": 0.9997267575197913,
+    "pr_auc": 0.9914048023350713,
+    "alert_threshold": 0.75
+  },
+  "feature_importances": {
+    "amount": 0.07122021913528442,
+    "amount_zscore": 0.014244657009840012,
+    "velocity_count_10min": 0.007740951143205166,
+    "geo_velocity_kmh": 0.08455532044172287,
+    "is_new_device": 0.7547341585159302,
+    "hour_sin": 0.002873294521123171,
+    "hour_cos": 0.0023711409885436296,
+    "channel_is_cnp": 0.062260184437036514
+  },
+  "mlflow_run_id": "bfa7e996802b4aa989672ad6048f6774"
+}

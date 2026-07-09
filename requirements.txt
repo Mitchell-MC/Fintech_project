@@ -1,0 +1,11 @@
+pandas
+numpy
+scikit-learn
+xgboost
+pyarrow
+faker
+confluent-kafka
+redis
+deltalake
+streamlit
+mlflow
