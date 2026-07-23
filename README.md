@@ -71,6 +71,24 @@ window) lives in Redis, bounded and TTL'd — not the full event history.
   passphrase in the dashboard — a stand-in for real row/column-level
   security (Unity Catalog, in production) that this environment doesn't
   have.
+- **Write-Audit-Publish micro-batches, not blind appends.** Before a flush
+  reaches the production Delta tables, `lakehouse/audit.py` runs a circuit-breaker
+  audit — zero rows, duplicate `transaction_id` within the batch, staleness. A
+  batch that fails is isolated to the dead-letter topic and trips
+  `BatchAuditError` (the consumer stops rather than publish a green-but-wrong
+  batch), so downstream keeps reading last-good data. Per-record schema
+  validation can't catch this — duplicate rows are each individually valid, the
+  *set* is broken (the Nov-2025 Cloudflare failure). Publishing is an idempotent
+  Delta `MERGE` upsert on `transaction_id`, so a consumer restart/rebalance or a
+  backfill re-run never double-counts.
+- **Fail loud at the ingest boundary, quarantine bad data.** Raw events are
+  validated against an explicit pydantic contract (`schema.py`) before scoring.
+  A malformed or invalid event isn't swallowed by a catch-all `try/except` (which
+  would let bad numbers flow silently into features and reports) and isn't
+  dropped — it's published to `transactions.deadletter` with the rejection reason
+  for later inspection/replay, and the stream keeps going. Genuine programming
+  errors are left to crash. The streaming path logs structured JSON
+  (`observability.py`), not `print`, so a failure is traceable to the exact event.
 - **Self-contained synthetic data.** Kaggle credentials and live access to
   the OFAC SDN list weren't available in this environment, so both the
   historical training set and the sanctions watchlist are generated
@@ -163,8 +181,25 @@ kind of enforced test coverage the dashboard's design system does:
 # message otherwise), plus a repeatable eval gate that retrains on the seeded
 # synthetic dataset and asserts precision/recall against
 # charter/PROJECT_CHARTER.md's targets (>= 0.90 / >= 0.90).
-PYTHONPATH=src ./.venv/Scripts/python -m pytest tests/aml tests/features tests/eval -v
+PYTHONPATH=src ./.venv/Scripts/python -m pytest tests/aml tests/features tests/eval tests/governance tests/streaming tests/lakehouse -v
 ```
+
+`tests/lakehouse/` covers Write-Audit-Publish: the batch circuit breaker raises
+on duplicate primary keys / zero rows / stale data before anything is published,
+and the idempotent `MERGE` writers prove that replaying a batch (or an
+overlapping one) doesn't duplicate rows in the Delta table.
+
+`tests/streaming/` covers the fail-loud ingest boundary: the pydantic schema
+contract rejects bad data (non-numeric/negative amount, out-of-range geo, missing
+required field, non-ISO timestamp) rather than letting it flow downstream, and a
+rejected event is routed to `transactions.deadletter` with its rejection reason
+attached instead of being silently dropped or crashing the stream.
+
+`tests/governance/` covers the table-driven layer: that the SCD2 field mapping
+reproduces the exact gold PII-masking the dashboard depends on, that the AML
+parameter table resolves the right effective row by transaction date, and that
+both fail loud (raise) on an unknown transform or overlapping/absent rows rather
+than silently passing bad data through.
 
 `.github/workflows/tests.yml` runs this suite (plus the dashboard's static
 anti-pattern checks) on every push/PR, with a Redis service container so the
@@ -176,13 +211,19 @@ step -- see DESIGN.md for why a screenshot diff needs a human to look at it.
 | Path | Purpose |
 |---|---|
 | `charter/` | Consulting project charter — KPIs, scope, definitions |
-| `src/fraud_aml/config.py` | Shared thresholds, paths, connection settings |
+| `governance/` | Table-driven SCD2 governance tables — field mappings, effective-dated AML parameters, lakehouse source registry (change a threshold/mapping with a dated row insert, not a code change) |
+| `src/fraud_aml/config.py` | Shared paths, connection settings, AML-threshold bootstrap defaults |
+| `src/fraud_aml/governance/` | Loaders + transform registry for the governance tables (SCD2-effective resolution) |
 | `src/fraud_aml/data_generation/` | Synthetic historical dataset + watchlist generators |
+| `src/fraud_aml/schema.py` | Pydantic ingest contract for raw events (fail-loud validation at the door) |
+| `src/fraud_aml/observability.py` | Structured JSON logging setup (`get_logger`) |
+| `src/fraud_aml/streaming/deadletter.py` | Dead-letter quarantine helpers for malformed/invalid events |
 | `src/fraud_aml/features.py` | Shared feature engineering + `AccountStateStore` interface |
 | `src/fraud_aml/ml/train_model.py` | Time-split XGBoost training with MLflow tracking |
 | `src/fraud_aml/streaming/` | Kafka producer, consumer, Redis-backed state store |
 | `src/fraud_aml/aml/rules.py` | Deterministic AML rule engine (watchlist + structuring) |
-| `src/fraud_aml/lakehouse/tables.py` | Bronze/silver/gold Delta Lake writers, PII masking/tokenization |
+| `src/fraud_aml/lakehouse/tables.py` | Bronze/silver/gold Delta Lake writers (idempotent MERGE upsert), PII masking/tokenization |
+| `src/fraud_aml/lakehouse/audit.py` | Batch data-quality circuit breaker (dup-PK / zero-row / freshness) for Write-Audit-Publish |
 | `src/fraud_aml/dashboard/app.py` | Streamlit compliance review UI |
 | `src/fraud_aml/dashboard/design_tokens.py` | OKLCH color/type/spacing tokens — the design system's source of truth |
 | `DESIGN.md` / `CLAUDE.md` | Dashboard visual system + anti-patterns / lean project context for agent-driven work |
@@ -199,21 +240,4 @@ the companion batch project), and production-grade secrets management for
 the PII tokenization key are all deliberately deferred — called out here so
 scope reads as a decision, not an oversight.
 
-## Interview / client pitch talking points
 
-- **Streaming vs. batch, justified both ways** — I can articulate why
-  streaming is correct here (sub-second fraud decisions) and why batch was
-  correct on the companion reconciliation project (daily/weekly ledger
-  close), rather than defaulting to one pattern everywhere.
-- **Compliance as an architectural constraint, not a bolt-on** — PII
-  masking happens at the write boundary into gold, and AML rules are kept
-  explicitly separate from the ML score so every flag is reconstructable
-  from a named, versioned rule.
-- **Train/serve parity by construction** — the same feature functions run
-  in training and in the live consumer against a common state-store
-  interface, closing off a whole class of silent production underperformance.
-- **Honest about synthetic-data ceilings** — the model's near-perfect
-  metrics reflect cleanly separable injected patterns, not a claim of
-  production-grade fraud detection; I can speak to what would degrade
-  (label noise, adversarial pattern drift, class imbalance at real-world
-  ratios) moving from this synthetic set to production traffic.

@@ -2,7 +2,9 @@
 __pycache__/
 *.pyc
 mlruns/
-lakehouse/
+# Delta data at the repo root only -- anchored so it does NOT also ignore the
+# src/fraud_aml/lakehouse/ source package or tests/lakehouse/.
+/lakehouse/
 data/historical/*.parquet
 
 # Visual-regression harness: baseline/ is the accepted reference and is

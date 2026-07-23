@@ -26,6 +26,7 @@ from confluent_kafka import Producer
 from faker import Faker
 
 from fraud_aml import config
+from fraud_aml.observability import get_logger
 from fraud_aml.data_generation.generate_historical_data import (
     _account_takeover_episode,
     _amount_anomaly_episode,
@@ -40,6 +41,8 @@ from fraud_aml.data_generation.generate_watchlist import generate_watchlist
 FRAUD_EPISODE_PROBABILITY = 0.01     # chance per tick a fraud episode fires instead of a normal txn
 STRUCTURING_EPISODE_PROBABILITY = 0.005
 N_LIVE_ACCOUNTS = 300
+
+log = get_logger("fraud_aml.producer")
 
 
 def _json_default(o):
@@ -64,7 +67,7 @@ def make_delivery_callback(stats):
     def _cb(err, msg):
         if err is not None:
             stats["errors"] += 1
-            print(f"  delivery failed: {err}", file=sys.stderr)
+            log.error("delivery failed", extra={"kafka_error": str(err)})
         else:
             stats["delivered"] += 1
     return _cb
@@ -76,8 +79,10 @@ def run(rate_per_sec: float, duration_seconds: int, bootstrap_servers: str):
     stats = {"delivered": 0, "errors": 0, "produced": 0}
     on_delivery = make_delivery_callback(stats)
 
-    print(f"Producing to '{config.TOPIC_TRANSACTIONS_RAW}' @ {bootstrap_servers} "
-          f"for {duration_seconds}s at ~{rate_per_sec}/s ({len(accounts)} simulated accounts)")
+    log.info("producing", extra={
+        "topic": config.TOPIC_TRANSACTIONS_RAW, "bootstrap": bootstrap_servers,
+        "duration_s": duration_seconds, "rate_per_sec": rate_per_sec, "accounts": len(accounts),
+    })
 
     end_at = time.time() + duration_seconds
     interval = 1.0 / rate_per_sec
@@ -110,11 +115,13 @@ def run(rate_per_sec: float, duration_seconds: int, bootstrap_servers: str):
             producer.poll(0)
             time.sleep(interval)
     except KeyboardInterrupt:
-        print("Interrupted, flushing...")
+        log.info("interrupted, flushing")
     finally:
         producer.flush(10)
 
-    print(f"Done. produced={stats['produced']} delivered={stats['delivered']} errors={stats['errors']}")
+    log.info("done", extra={
+        "produced": stats["produced"], "delivered": stats["delivered"], "errors": stats["errors"],
+    })
 
 
 if __name__ == "__main__":

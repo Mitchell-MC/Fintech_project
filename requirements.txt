@@ -5,6 +5,7 @@ xgboost
 pyarrow
 faker
 confluent-kafka
+pydantic
 redis
 deltalake
 streamlit

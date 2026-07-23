@@ -1,0 +1,10 @@
+layer,source_field,target_field,transform,drop_source,is_pii,begin_date,end_date,note
+silver,event_ts,event_ts,iso_ts,false,false,2020-01-01,,normalize event timestamp to ISO-8601
+silver,amount,amount,cast_float,false,false,2020-01-01,,enforce numeric amount type
+silver,geo_lat,geo_lat,cast_float,false,false,2020-01-01,,enforce numeric latitude
+silver,geo_lon,geo_lon,cast_float,false,false,2020-01-01,,enforce numeric longitude
+silver,customer_name,customer_name,strip_str,false,true,2020-01-01,,standardize whitespace; PII retained in silver by design
+silver,card_number_masked,card_number_masked,strip_str,false,true,2020-01-01,,standardize whitespace
+gold,customer_name,customer_name_masked,mask_pii,true,true,2020-01-01,,mask PII for analytics layer; raw name dropped from gold
+gold,customer_name,customer_name_token,hmac_token,true,true,2020-01-01,,deterministic HMAC token to re-join silver under elevated access
+gold,aml_flags,aml_flags_json,json_encode,true,false,2020-01-01,,serialize AML flag list for columnar storage

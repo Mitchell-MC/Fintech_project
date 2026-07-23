@@ -1,0 +1,3 @@
+param_set,ctr_reporting_threshold,structuring_window_hours,structuring_min_txn_count,structuring_proximity_ratio,ruleset_version,begin_date,end_date,approved_by,note
+default,10000,48,3,0.90,aml-rules-v0,2020-01-01,2025-01-01,compliance-committee,initial CTR structuring lookback window
+default,10000,24,3,0.90,aml-rules-v1,2025-01-01,,compliance-committee,tightened structuring lookback 48h->24h per 2024 typology review

@@ -36,5 +36,5 @@ jobs:
 
       - name: Run unit tests, eval gate, and dashboard static checks
         run: >-
-          pytest tests/aml tests/features tests/eval
+          pytest tests/aml tests/features tests/eval tests/governance tests/streaming tests/lakehouse
           tests/design/test_static_antipatterns.py -v

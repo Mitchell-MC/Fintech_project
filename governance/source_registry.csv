@@ -1,0 +1,4 @@
+layer,relative_path,is_primary,begin_date,end_date,note
+bronze,bronze/transactions,true,2020-01-01,,append-only landing zone
+silver,silver/transactions,true,2020-01-01,,cleaned/typed transactions (full PII)
+gold,gold/fact_transaction_risk,true,2020-01-01,,risk-scored PII-masked analytics mart
