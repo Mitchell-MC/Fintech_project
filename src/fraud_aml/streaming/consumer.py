@@ -135,6 +135,9 @@ def run(bootstrap_servers: str, group_id: str, batch_size: int, flush_interval_s
             event = json.loads(msg.value())
             enriched = process_event(event, model, watchlist_names, store)
 
+            # Same input dict to both buffers is fine here -- write_bronze_batch()
+            # stamps ingest metadata and write_silver_batch() strips it back off,
+            # so bronze and silver diverge on disk even though they start identical.
             bronze_buf.append(dict(event))
             silver_buf.append(dict(event))
             gold_buf.append(enriched)

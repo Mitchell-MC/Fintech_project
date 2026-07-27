@@ -15,6 +15,10 @@ REDIS_PORT = int(os.environ.get("REDIS_PORT", 6380))
 REDIS_DB = int(os.environ.get("REDIS_DB", 0))
 
 # --- Lakehouse paths (Delta Lake tables via delta-rs) ---
+# "fact_transaction_risk" is a one-big-table (OBT) layer, not a Kimball star --
+# there's no separate dim_account/dim_device around it. It's named "fact_"
+# because it sits at one-row-per-scored-transaction grain, not because it's a
+# dimensional model. See GOLD_AML_FLAGS below for the actual audit/history table.
 LAKEHOUSE_ROOT = PROJECT_ROOT / "lakehouse"
 BRONZE_TRANSACTIONS = str(LAKEHOUSE_ROOT / "bronze" / "transactions")
 SILVER_TRANSACTIONS = str(LAKEHOUSE_ROOT / "silver" / "transactions")
@@ -46,3 +50,12 @@ MODEL_VERSION = "fraud-xgb-v1"  # single source of truth -- imported by both tra
 
 # --- PII access control (simulated RBAC) ---
 COMPLIANCE_ROLE_PASSPHRASE = os.environ.get("COMPLIANCE_ROLE_PASSPHRASE", "audit-2026")
+
+# --- PII tokenization (gold-layer customer_name masking) ---
+# HMAC key for deterministic customer_name -> customer_name_token hashing. A real
+# deployment would pull this from a secrets manager, not an env var default --
+# see README "What's out of scope".
+PII_TOKEN_KEY = os.environ.get("PII_TOKEN_KEY", "dev-only-token-key-do-not-use-in-prod")
+
+# --- AML audit trail (insert-only satellite table, independent of gold's lifecycle) ---
+GOLD_AML_FLAGS = str(LAKEHOUSE_ROOT / "gold" / "aml_flags")
