@@ -71,6 +71,21 @@ window) lives in Redis, bounded and TTL'd — not the full event history.
   passphrase in the dashboard — a stand-in for real row/column-level
   security (Unity Catalog, in production) that this environment doesn't
   have.
+- **Bronze is genuinely replayable, and the layers are derived, not parallel.**
+  `rebuild.py` reconstructs silver from bronze and gold from silver, so the
+  medallion layers are actually chained rather than three writes of the same
+  in-memory dict. The two halves cost very different things: `bronze → silver`
+  must replay per-account state in event order (features depend on state as of
+  each event, so there's no way to rebuild a date slice without warm state from
+  before it), while `silver → gold` is a pure function — no Redis, no history
+  replay. That asymmetry is the reason silver stores features at all.
+- **Data quality is asserted against the tables, not just the writers.**
+  `lakehouse/expectations.py` declares per-table expectations (`Unique`,
+  `Range`, `AcceptedValues`, `NotNull`, `MustNotExist`) plus a referential check
+  that every `aml_flags.transaction_id` exists in gold. `MustNotExist` on
+  gold's `customer_name` is the one that earns its keep: the writer unit tests
+  prove `write_gold_batch()` strips PII, but only an on-disk check can prove
+  that what's *actually in the table* came from that function.
 - **Silver stores the feature vector, not just the cleaned event.** The
   features the model scores on (`features.FEATURE_COLUMNS`) depend on
   per-account state *as of the instant the event arrived*, and Redis holds
@@ -208,7 +223,11 @@ a human to look at it.
 | `src/fraud_aml/streaming/` | Kafka producer, consumer, Redis-backed state store |
 | `src/fraud_aml/aml/rules.py` | Deterministic AML rule engine (watchlist + structuring) |
 | `src/fraud_aml/lakehouse/tables.py` | Bronze/silver/gold Delta Lake writers, PII masking/tokenization, replay-idempotent upserts |
-| `src/fraud_aml/lakehouse/tests/` | Unit tests for the Delta writers, the insert-only AML audit trail, and replay idempotency |
+| `src/fraud_aml/rebuild.py` | Rebuilds silver from bronze and gold from silver — the backfill / re-score path |
+| `src/fraud_aml/scoring.py` | Shared gold-record construction, used by both the live consumer and the rebuild |
+| `src/fraud_aml/lakehouse/expectations.py` | Declarative per-table data-quality expectations + referential check |
+| `tools/validate_lakehouse.py` | CLI that validates the lakehouse on disk; exits non-zero on any violation |
+| `src/fraud_aml/lakehouse/tests/` | Unit tests for the Delta writers, the insert-only AML audit trail, replay idempotency, and the expectations |
 | `src/fraud_aml/streaming/tests/` | Unit tests for the consumer's bronze/silver/gold record split and the Redis state store (Welford stats, window trimming) |
 | `pytest.ini` | Single source of truth for test selection + `PYTHONPATH`, shared by local runs and CI |
 | `src/fraud_aml/dashboard/app.py` | Streamlit compliance review UI |

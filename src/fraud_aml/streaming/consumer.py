@@ -33,6 +33,7 @@ from confluent_kafka import Consumer, Producer
 from fraud_aml import config
 from fraud_aml.aml.rules import evaluate_aml_rules, load_watchlist_normalized
 from fraud_aml.features import FEATURE_COLUMNS, compute_features, update_state
+from fraud_aml.scoring import build_gold_record
 from fraud_aml.streaming.state_store import RedisAccountStore
 from fraud_aml.lakehouse import tables as lake
 
@@ -77,30 +78,15 @@ def process_event(event: dict, model, watchlist_names: set, store: RedisAccountS
     # Commit AFTER scoring so this event's own values don't leak into its own features.
     update_state(event, store)
 
-    is_alert = fraud_score >= config.FRAUD_SCORE_ALERT_THRESHOLD or len(aml_flags) > 0
-
     # Reason: the feature vector depends on per-account state as of the instant
     # this event arrived, and Redis holds that state only transiently (the
     # velocity/wire ZSETs are trimmed and TTL'd). Persisting the exact features
-    # into silver is what makes gold a pure function of silver -- a re-score
-    # replays silver rather than replaying the entire event history through a
-    # warm state store. Values are stored unrounded; gold rounds for display.
+    # into silver is what lets rebuild.rebuild_gold_from_silver() re-score
+    # without replaying history. Values are stored unrounded; gold rounds them.
     silver_record = {**event, **feats}
 
-    enriched = dict(silver_record)
-    enriched.update({
-        "fraud_score": round(fraud_score, 6),
-        "model_version": config.MODEL_VERSION,
-        "is_alert": bool(is_alert),
-        "aml_flags": [{"rule_id": f.rule_id, "rule_version": f.rule_version, "reason": f.reason} for f in aml_flags],
-        "aml_flag_count": len(aml_flags),
-        "velocity_count_10min": feats["velocity_count_10min"],
-        "amount_zscore": round(feats["amount_zscore"], 3),
-        "geo_velocity_kmh": round(feats["geo_velocity_kmh"], 1),
-        "is_new_device": feats["is_new_device"],
-        "_scored_ts": datetime.now(timezone.utc).isoformat(),
-    })
-    return silver_record, enriched
+    # Shared with the rebuild path so a replay produces an identically-shaped row.
+    return silver_record, build_gold_record(silver_record, fraud_score, aml_flags)
 
 
 def flush_batches(bronze_buf, silver_buf, gold_buf, batch_tag):

@@ -7,16 +7,17 @@ over already-consumed offsets is therefore safe -- see _merge() for why.
 Layer contract:
   - bronze: raw event exactly as consumed off Kafka, plus ingest metadata
     (batch_tag, _ingested_ts). Append-only, never mutated -- the replay source
-    of truth if a downstream layer needs to be rebuilt. Deliberately NOT
-    deduplicated: a replay is itself an ingest event, and bronze is the log of
-    what arrived when, distinguished by _batch_tag/_ingested_ts. Deduplication
-    is silver's job.
+    of truth if a downstream layer needs to be rebuilt -- read back by
+    rebuild.rebuild_silver_from_bronze(). Deliberately NOT deduplicated: a
+    replay is itself an ingest event, and bronze is the log of what arrived
+    when, distinguished by _batch_tag/_ingested_ts. Deduplication is silver's job.
   - silver: cleaned, deduplicated, full PII (including customer_name), plus the
     exact point-in-time feature vector the model was scored on (every column in
     features.FEATURE_COLUMNS). Persisting the features here -- rather than
     leaving them to be recomputed from transient Redis state -- is what makes
-    gold reproducible from silver alone: a re-score replays silver instead of
-    replaying the whole event history through a warm state store. This is also
+    gold reproducible from silver alone: rebuild.rebuild_gold_from_silver()
+    re-scores from these stored values instead of replaying the whole event
+    history through a warm state store. This is also
     the only layer the dashboard's compliance-role token-join is allowed to read
     from. Upserted on transaction_id, so it holds exactly one row per
     transaction no matter how many times an event is replayed.
@@ -184,6 +185,21 @@ def _read_table(table_path: str) -> pd.DataFrame:
         return DeltaTable(table_path).to_pandas()
     except TableNotFoundError:
         return pd.DataFrame()
+
+
+def read_bronze() -> pd.DataFrame:
+    """Raw ingest log, including ingest metadata and any replay duplicates.
+    Read by rebuild.rebuild_silver_from_bronze() -- this is what makes bronze's
+    "replay source of truth" contract real rather than aspirational.
+    """
+    return _read_table(config.BRONZE_TRANSACTIONS)
+
+
+def read_silver() -> pd.DataFrame:
+    """Cleaned, deduplicated, full-PII layer including the persisted feature
+    vector. Read by rebuild.rebuild_gold_from_silver().
+    """
+    return _read_table(config.SILVER_TRANSACTIONS)
 
 
 def read_gold() -> pd.DataFrame:
