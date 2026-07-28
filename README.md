@@ -71,6 +71,24 @@ window) lives in Redis, bounded and TTL'd — not the full event history.
   passphrase in the dashboard — a stand-in for real row/column-level
   security (Unity Catalog, in production) that this environment doesn't
   have.
+- **Silver stores the feature vector, not just the cleaned event.** The
+  features the model scores on (`features.FEATURE_COLUMNS`) depend on
+  per-account state *as of the instant the event arrived*, and Redis holds
+  that state only transiently — the velocity and wire windows are trimmed and
+  TTL'd on every write. Persisting the exact features into silver is what
+  makes gold reproducible from silver alone: re-scoring becomes a replay of
+  one table, not a replay of the entire event history through a warm state
+  store. Gold rounds those values for display; silver keeps full precision.
+- **Replaying the stream is safe: bronze appends, silver/gold upsert.** A
+  crash-restart or a deliberate backfill re-reads Kafka offsets the consumer
+  has already seen. Silver and gold are merged on `transaction_id` so they
+  hold exactly one row per transaction regardless, and a re-score under a new
+  `model_version` overwrites rather than accumulates — without that, gold's
+  one-row-per-scored-transaction grain (and every count and alert rate derived
+  from it) was only correct if the pipeline never re-ran. Bronze stays
+  append-only on purpose: it's the log of what arrived when. The AML audit
+  table merges insert-only, so a replay can never rewrite an existing flag's
+  `reason` or `_recorded_ts`.
 - **Self-contained synthetic data.** Kaggle credentials and live access to
   the OFAC SDN list weren't available in this environment, so both the
   historical training set and the sanctions watchlist are generated
@@ -158,18 +176,25 @@ The AML rule engine, the feature pipeline, and the fraud model have the same
 kind of enforced test coverage the dashboard's design system does:
 
 ```bash
-# Unit tests for aml/rules.py and features.py (the Redis-backed train/serve
-# parity test needs `docker compose up -d redis`; it skips with a clear
-# message otherwise), plus a repeatable eval gate that retrains on the seeded
+# Runs everything: the aml/rules.py and features.py unit tests (the Redis-backed
+# train/serve parity test needs `docker compose up -d redis`; it skips with a
+# clear message otherwise), the lakehouse writer tests (PII masking, the
+# insert-only audit trail, replay idempotency), the dashboard's static
+# anti-pattern checks, and a repeatable eval gate that retrains on the seeded
 # synthetic dataset and asserts precision/recall against
 # charter/PROJECT_CHARTER.md's targets (>= 0.90 / >= 0.90).
-PYTHONPATH=src ./.venv/Scripts/python -m pytest tests/aml tests/features tests/eval -v
+./.venv/Scripts/python -m pytest -v
 ```
 
-`.github/workflows/tests.yml` runs this suite (plus the dashboard's static
-anti-pattern checks) on every push/PR, with a Redis service container so the
-parity test always runs in CI. Playwright's visual regression stays a manual
-step -- see DESIGN.md for why a screenshot diff needs a human to look at it.
+Test selection and `PYTHONPATH` both live in `pytest.ini`, so a bare `pytest`
+collects the same suite locally and in CI. Hand-listing directories in the
+workflow is what previously left `src/fraud_aml/lakehouse/tests/` out of CI --
+including the test asserting a raw `customer_name` never reaches gold.
+
+`.github/workflows/tests.yml` runs this suite on every push/PR with a Redis
+service container so the parity test always runs in CI. Playwright's visual
+regression stays a manual step -- see DESIGN.md for why a screenshot diff needs
+a human to look at it.
 
 ## Repository layout
 
@@ -182,7 +207,10 @@ step -- see DESIGN.md for why a screenshot diff needs a human to look at it.
 | `src/fraud_aml/ml/train_model.py` | Time-split XGBoost training with MLflow tracking |
 | `src/fraud_aml/streaming/` | Kafka producer, consumer, Redis-backed state store |
 | `src/fraud_aml/aml/rules.py` | Deterministic AML rule engine (watchlist + structuring) |
-| `src/fraud_aml/lakehouse/tables.py` | Bronze/silver/gold Delta Lake writers, PII masking/tokenization |
+| `src/fraud_aml/lakehouse/tables.py` | Bronze/silver/gold Delta Lake writers, PII masking/tokenization, replay-idempotent upserts |
+| `src/fraud_aml/lakehouse/tests/` | Unit tests for the Delta writers, the insert-only AML audit trail, and replay idempotency |
+| `src/fraud_aml/streaming/tests/` | Unit tests for the consumer's bronze/silver/gold record split and the Redis state store (Welford stats, window trimming) |
+| `pytest.ini` | Single source of truth for test selection + `PYTHONPATH`, shared by local runs and CI |
 | `src/fraud_aml/dashboard/app.py` | Streamlit compliance review UI |
 | `src/fraud_aml/dashboard/design_tokens.py` | OKLCH color/type/spacing tokens — the design system's source of truth |
 | `DESIGN.md` / `CLAUDE.md` | Dashboard visual system + anti-patterns / lean project context for agent-driven work |

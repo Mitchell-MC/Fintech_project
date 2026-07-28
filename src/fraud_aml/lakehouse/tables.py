@@ -1,14 +1,28 @@
 """Bronze/silver/gold Delta Lake writers, PII masking/tokenization, and the
 AML audit trail.
 
+Write semantics: bronze appends, silver/gold upsert. Re-running the consumer
+over already-consumed offsets is therefore safe -- see _merge() for why.
+
 Layer contract:
   - bronze: raw event exactly as consumed off Kafka, plus ingest metadata
     (batch_tag, _ingested_ts). Append-only, never mutated -- the replay source
-    of truth if a downstream layer needs to be rebuilt.
-  - silver: cleaned, deduplicated, full PII (including customer_name). This is
-    the only layer the dashboard's compliance-role token-join is allowed to
-    read from.
-  - gold: risk-scored, PII-masked. customer_name is replaced with
+    of truth if a downstream layer needs to be rebuilt. Deliberately NOT
+    deduplicated: a replay is itself an ingest event, and bronze is the log of
+    what arrived when, distinguished by _batch_tag/_ingested_ts. Deduplication
+    is silver's job.
+  - silver: cleaned, deduplicated, full PII (including customer_name), plus the
+    exact point-in-time feature vector the model was scored on (every column in
+    features.FEATURE_COLUMNS). Persisting the features here -- rather than
+    leaving them to be recomputed from transient Redis state -- is what makes
+    gold reproducible from silver alone: a re-score replays silver instead of
+    replaying the whole event history through a warm state store. This is also
+    the only layer the dashboard's compliance-role token-join is allowed to read
+    from. Upserted on transaction_id, so it holds exactly one row per
+    transaction no matter how many times an event is replayed.
+  - gold: risk-scored, PII-masked. Upserted on transaction_id; a re-score
+    (e.g. under a new model_version) overwrites the prior row rather than
+    accumulating a second one. customer_name is replaced with
     customer_name_masked + a deterministic customer_name_token (HMAC-SHA256);
     the raw name never lands here. One row per scored transaction (an OBT
     consumption layer, not a Kimball star -- see config.py's note on
@@ -23,6 +37,7 @@ import hashlib
 import hmac
 import json
 from datetime import datetime, timezone
+from typing import List
 
 import pandas as pd
 from deltalake import DeltaTable, write_deltalake
@@ -55,6 +70,52 @@ def _write(records: list, table_path: str, mode: str = "append") -> None:
     write_deltalake(table_path, df, mode=mode)
 
 
+def _merge(records: list, table_path: str, keys: List[str], update_on_match: bool) -> None:
+    """Upsert `records` into a Delta table keyed on `keys`, making the write
+    idempotent under replay.
+
+    Reason: the consumer can legitimately be restarted against Kafka offsets it
+    has already read (a crash-restart with `auto.offset.reset=latest` still
+    re-delivers anything uncommitted, and a backfill re-reads on purpose). An
+    unconditional append silently doubled every affected row, so gold's
+    one-row-per-scored-transaction grain -- and any count or rate derived from
+    it -- was only correct if the pipeline never re-ran.
+
+    Args:
+        records (list): Row dicts to upsert. Empty is a no-op.
+        table_path (str): Delta table location; created if it does not exist.
+        keys (List[str]): Columns forming the table's grain.
+        update_on_match (bool): True overwrites a matched row (silver/gold adopt
+            the newest values, e.g. a re-score under a new model_version). False
+            leaves matched rows untouched, which is what keeps gold/aml_flags
+            insert-only -- an existing audit row is never rewritten.
+    """
+    if not records:
+        return
+
+    # Reason: Delta errors out if a single target row matches multiple source
+    # rows, so collapse within-batch duplicates first. Last occurrence wins,
+    # matching the update_on_match=True semantics below.
+    df = pd.DataFrame(records).drop_duplicates(subset=keys, keep="last")
+
+    try:
+        target = DeltaTable(table_path)
+    except TableNotFoundError:
+        write_deltalake(table_path, df, mode="append")
+        return
+
+    predicate = " AND ".join(f"target.{key} = source.{key}" for key in keys)
+    merger = target.merge(
+        source=df,
+        predicate=predicate,
+        source_alias="source",
+        target_alias="target",
+    )
+    if update_on_match:
+        merger = merger.when_matched_update_all()
+    merger.when_not_matched_insert_all().execute()
+
+
 def write_bronze_batch(events: list, batch_tag: str) -> None:
     """Lands raw events unmodified, tagged with ingest metadata. Append-only."""
     now = datetime.now(timezone.utc).isoformat()
@@ -70,7 +131,7 @@ def write_silver_batch(events: list) -> None:
         {k: v for k, v in e.items() if not k.startswith("_")}
         for e in events
     ]
-    _write(records, config.SILVER_TRANSACTIONS)
+    _merge(records, config.SILVER_TRANSACTIONS, ["transaction_id"], update_on_match=True)
 
 
 def write_gold_batch(enriched_events: list) -> None:
@@ -85,7 +146,7 @@ def write_gold_batch(enriched_events: list) -> None:
         record["customer_name_token"] = tokenize_name(raw_name)
         record["aml_flags_json"] = json.dumps(e.get("aml_flags", []))
         records.append(record)
-    _write(records, config.GOLD_RECONCILED)
+    _merge(records, config.GOLD_RECONCILED, ["transaction_id"], update_on_match=True)
 
     _write_aml_flags(enriched_events)
 
@@ -93,6 +154,10 @@ def write_gold_batch(enriched_events: list) -> None:
 def _write_aml_flags(enriched_events: list) -> None:
     """Insert-only satellite: one row per (transaction_id, rule_id, rule_version).
     Never updated after being written, independent of gold's own lifecycle.
+
+    Merged rather than appended so a replay cannot duplicate an audit row, and
+    with update_on_match=False so the original _recorded_ts and reason survive
+    verbatim -- a rewritten audit record would defeat the point of the table.
     """
     rows = []
     for e in enriched_events:
@@ -106,7 +171,12 @@ def _write_aml_flags(enriched_events: list) -> None:
                 "reason": flag["reason"],
                 "_recorded_ts": datetime.now(timezone.utc).isoformat(),
             })
-    _write(rows, config.GOLD_AML_FLAGS)
+    _merge(
+        rows,
+        config.GOLD_AML_FLAGS,
+        ["transaction_id", "rule_id", "rule_version"],
+        update_on_match=False,
+    )
 
 
 def _read_table(table_path: str) -> pd.DataFrame:

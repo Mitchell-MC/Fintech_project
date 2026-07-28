@@ -29,12 +29,12 @@ jobs:
 
       - uses: actions/setup-python@v5
         with:
-          python-version: "3.9"
+          python-version: "3.13"
 
       - name: Install dependencies
         run: pip install -r requirements.txt -r requirements-dev.txt
 
+      # Test selection lives in pytest.ini (testpaths), not here -- hand-listing
+      # directories is what previously left the lakehouse tests out of CI.
       - name: Run unit tests, eval gate, and dashboard static checks
-        run: >-
-          pytest tests/aml tests/features tests/eval
-          tests/design/test_static_antipatterns.py -v
+        run: pytest -v

@@ -118,6 +118,113 @@ def test_aml_flags_persist_across_multiple_gold_batches():
     assert len(df) == 2
 
 
+# --- idempotency under replay ---
+
+def test_write_bronze_batch_appends_on_replay():
+    """Bronze is deliberately append-only: it logs what arrived when, so the
+    same event re-ingested under a new batch tag is two ingest records."""
+    event = _event()
+    lake.write_bronze_batch([event], batch_tag="batch-1")
+    lake.write_bronze_batch([event], batch_tag="batch-2")
+    df = lake._read_table(config.BRONZE_TRANSACTIONS)
+    assert len(df) == 2
+    assert set(df["_batch_tag"]) == {"batch-1", "batch-2"}
+
+
+def test_write_silver_batch_does_not_duplicate_on_replay():
+    event = _event()
+    lake.write_silver_batch([event])
+    lake.write_silver_batch([event])
+    df = lake._read_table(config.SILVER_TRANSACTIONS)
+    assert len(df) == 1
+
+
+def test_write_silver_batch_updates_existing_row_on_replay():
+    event = _event(amount=100.0)
+    lake.write_silver_batch([event])
+    lake.write_silver_batch([{**event, "amount": 250.0}])
+    df = lake._read_table(config.SILVER_TRANSACTIONS)
+    assert len(df) == 1
+    assert df.iloc[0]["amount"] == 250.0
+
+
+def test_write_gold_batch_does_not_duplicate_on_replay():
+    enriched = _event(fraud_score=0.9, is_alert=True, aml_flags=[])
+    lake.write_gold_batch([enriched])
+    lake.write_gold_batch([enriched])
+    df = lake.read_gold()
+    assert len(df) == 1
+
+
+def test_write_gold_batch_rescore_overwrites_prior_score():
+    """A re-score under a new model_version replaces the row rather than
+    leaving two rows at the same transaction grain."""
+    enriched = _event(fraud_score=0.10, model_version="v1", is_alert=False, aml_flags=[])
+    lake.write_gold_batch([enriched])
+    lake.write_gold_batch([{**enriched, "fraud_score": 0.95, "model_version": "v2", "is_alert": True}])
+    df = lake.read_gold()
+    assert len(df) == 1
+    assert df.iloc[0]["fraud_score"] == 0.95
+    assert df.iloc[0]["model_version"] == "v2"
+    assert bool(df.iloc[0]["is_alert"]) is True
+
+
+def test_duplicate_transaction_ids_within_one_batch_collapse_to_one_row():
+    """Delta rejects a merge where one target row matches multiple source rows,
+    so within-batch duplicates are collapsed before the merge (last wins)."""
+    txn_id = str(uuid.uuid4())
+    lake.write_silver_batch([
+        _event(transaction_id=txn_id, amount=100.0),
+        _event(transaction_id=txn_id, amount=300.0),
+    ])
+    df = lake._read_table(config.SILVER_TRANSACTIONS)
+    assert len(df) == 1
+    assert df.iloc[0]["amount"] == 300.0
+
+
+def test_aml_flags_not_duplicated_on_replay():
+    flags = [{"rule_id": "AML-001-WATCHLIST-MATCH", "rule_version": "aml-rules-v1", "reason": "matched"}]
+    enriched = _event(fraud_score=0.1, is_alert=True, aml_flags=flags)
+    lake.write_gold_batch([enriched])
+    lake.write_gold_batch([enriched])
+    df = lake.read_aml_flags()
+    assert len(df) == 1
+
+
+def test_aml_flags_replay_preserves_original_audit_row():
+    """Insert-only means a replay must not rewrite an existing audit record --
+    the original reason and _recorded_ts stand."""
+    txn_id = str(uuid.uuid4())
+    original = [{"rule_id": "AML-002-STRUCTURING", "rule_version": "aml-rules-v1", "reason": "original reason"}]
+    lake.write_gold_batch([_event(transaction_id=txn_id, fraud_score=0.1, is_alert=True, aml_flags=original)])
+    first_recorded_ts = lake.read_aml_flags().iloc[0]["_recorded_ts"]
+
+    tampered = [{"rule_id": "AML-002-STRUCTURING", "rule_version": "aml-rules-v1", "reason": "rewritten reason"}]
+    lake.write_gold_batch([_event(transaction_id=txn_id, fraud_score=0.1, is_alert=True, aml_flags=tampered)])
+
+    df = lake.read_aml_flags()
+    assert len(df) == 1
+    assert df.iloc[0]["reason"] == "original reason"
+    assert df.iloc[0]["_recorded_ts"] == first_recorded_ts
+
+
+def test_aml_flags_new_rule_version_is_a_separate_audit_row():
+    """rule_version is part of the grain, so re-running under a revised ruleset
+    records a new flag rather than silently replacing the old one."""
+    txn_id = str(uuid.uuid4())
+    lake.write_gold_batch([_event(
+        transaction_id=txn_id, fraud_score=0.1, is_alert=True,
+        aml_flags=[{"rule_id": "AML-002-STRUCTURING", "rule_version": "aml-rules-v1", "reason": "v1 hit"}],
+    )])
+    lake.write_gold_batch([_event(
+        transaction_id=txn_id, fraud_score=0.1, is_alert=True,
+        aml_flags=[{"rule_id": "AML-002-STRUCTURING", "rule_version": "aml-rules-v2", "reason": "v2 hit"}],
+    )])
+    df = lake.read_aml_flags()
+    assert len(df) == 2
+    assert set(df["rule_version"]) == {"aml-rules-v1", "aml-rules-v2"}
+
+
 # --- compliance token-join (read_silver_by_token) ---
 
 def test_read_silver_by_token_resolves_matching_identity():

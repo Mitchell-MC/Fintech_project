@@ -1,11 +1,20 @@
-pandas
-numpy
-scikit-learn
-xgboost
-pyarrow
-faker
-confluent-kafka
-redis
-deltalake
-streamlit
-mlflow
+# Exact pins, not ranges. Reason: models/fraud_model.json is a committed XGBoost
+# artifact loaded at inference time by streaming/consumer.py. XGBoost's
+# serialization format and scikit-learn's estimator pickling both change across
+# releases, so an unpinned install can produce an environment that cannot load
+# the very model this repo ships. Pinning the rest keeps the eval gate in
+# tests/eval/ reproducible run-to-run.
+#
+# These pins require Python 3.11+ (numpy 2.5 / pandas 2.3 / streamlit 1.60);
+# CI and local dev both run 3.13.
+pandas==2.3.3
+numpy==2.5.1
+scikit-learn==1.9.0
+xgboost==3.3.0
+pyarrow==24.0.0
+faker==40.36.0
+confluent-kafka==2.15.0
+redis==8.0.1
+deltalake==1.6.2
+streamlit==1.60.0
+mlflow==3.14.0
