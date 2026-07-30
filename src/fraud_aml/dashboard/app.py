@@ -8,6 +8,7 @@ name back to the real customer_name by token-joining against the silver table
 (full PII). In production this gate would be Unity Catalog row/column ACLs tied
 to a real identity, not an app-level passphrase -- see README for that mapping.
 """
+import hmac
 import sys
 from pathlib import Path
 
@@ -92,7 +93,7 @@ def alert_queue(df: pd.DataFrame, reveal_pii: bool):
     alerts["aml_reasons"] = alerts["aml_flags_json"].apply(_reasons)
     display_cols = [
         "event_ts", "transaction_id", "account_id",
-        "customer_name_masked" if not reveal_pii else "customer_name_masked",
+        "customer_name_masked",
         "amount", "channel", "merchant_category", "geo_country",
         "fraud_score", "velocity_count_10min", "geo_velocity_kmh", "is_new_device",
         "aml_flag_count", "aml_reasons",
@@ -122,7 +123,7 @@ def main():
     with st.sidebar:
         st.header("Access control")
         passphrase = st.text_input("Compliance role passphrase", type="password")
-        reveal_pii = passphrase == config.COMPLIANCE_ROLE_PASSPHRASE
+        reveal_pii = hmac.compare_digest(passphrase, config.COMPLIANCE_ROLE_PASSPHRASE)
         st.caption("PII resolution unlocked" if reveal_pii else "General analyst view (PII masked)")
         st.divider()
         if st.button("Refresh data"):
