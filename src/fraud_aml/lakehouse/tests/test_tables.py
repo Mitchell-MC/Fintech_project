@@ -87,6 +87,30 @@ def test_write_gold_batch_serializes_aml_flags_to_json_column():
     assert json.loads(df.iloc[0]["aml_flags_json"]) == flags
 
 
+def test_write_gold_batch_drops_the_raw_aml_flags_column():
+    """aml_flags_json is the persisted form; the raw list<struct> column must
+    not land in gold at all -- see test below for why."""
+    enriched = _event(fraud_score=0.1, is_alert=True, aml_flags=[{"rule_id": "R", "rule_version": "v1", "reason": "x"}])
+    lake.write_gold_batch([enriched])
+    df = lake._read_table(config.GOLD_RECONCILED)
+    assert "aml_flags" not in df.columns
+
+
+def test_write_gold_batch_mixed_empty_and_populated_aml_flags_across_batches():
+    """Regression: pyarrow infers an all-empty aml_flags batch as list<null>,
+    so a later batch with real flag structs (list<struct<...>>) failed Delta's
+    merge-time cast when the raw column was persisted. Excluding it entirely
+    (see write_gold_batch) sidesteps the type-inference mismatch."""
+    lake.write_gold_batch([_event(transaction_id="T-1", fraud_score=0.1, is_alert=False, aml_flags=[])])
+    flagged = _event(
+        transaction_id="T-2", fraud_score=0.1, is_alert=True,
+        aml_flags=[{"rule_id": "AML-001-WATCHLIST-MATCH", "rule_version": "aml-rules-v1", "reason": "matched"}],
+    )
+    lake.write_gold_batch([flagged])  # must not raise
+    df = lake.read_gold()
+    assert len(df) == 2
+
+
 # --- AML audit trail (insert-only satellite) ---
 
 def test_gold_batch_with_no_flags_writes_no_aml_rows():

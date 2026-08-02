@@ -169,7 +169,12 @@ def write_gold_batch(enriched_events: list) -> None:
     """
     records = []
     for e in enriched_events:
-        record = {k: v for k, v in e.items() if k != "customer_name"}
+        # Reason: aml_flags (list<struct>) is dropped here, not just renamed --
+        # pyarrow infers its element type per-batch, and a batch of all-empty
+        # lists (list<null>) merged against an earlier batch with real flag
+        # structs (list<struct<...>>) fails Delta's schema cast. aml_flags_json
+        # carries the same data as a stable string column instead.
+        record = {k: v for k, v in e.items() if k not in ("customer_name", "aml_flags")}
         raw_name = e.get("customer_name", "")
         record["customer_name_masked"] = _mask_name(raw_name)
         record["customer_name_token"] = tokenize_name(raw_name)
