@@ -59,3 +59,22 @@ PII_TOKEN_KEY = os.environ.get("PII_TOKEN_KEY", "dev-only-token-key-do-not-use-i
 
 # --- AML audit trail (insert-only satellite table, independent of gold's lifecycle) ---
 GOLD_AML_FLAGS = str(LAKEHOUSE_ROOT / "gold" / "aml_flags")
+
+# --- Fixed-cardinality (enum) contract for the transaction event schema ---
+# Single source of truth for every field the generator/producer treats as a
+# closed set (see data_generation.generate_historical_data). Bronze detects
+# values outside these sets without blocking the write; silver enforces them
+# and rejects the record. See lakehouse/expectations.py ENUM_CONTRACT.
+ACCEPTED_CHANNELS = {"card_present", "card_not_present", "wire_transfer", "ach_transfer"}
+ACCEPTED_CURRENCIES = {"USD"}
+ACCEPTED_MERCHANT_CATEGORIES = {
+    "grocery", "electronics", "travel", "restaurant", "utilities",
+    "clothing", "entertainment", "online_marketplace", "pharmacy",
+    "gas_station", "wire_office",
+}
+ACCEPTED_GEO_COUNTRIES = {"US", "GB", "FR", "DE", "JP", "AU", "CA", "MX"}
+ACCEPTED_FRAUD_PATTERNS = {
+    "normal", "card_testing", "impossible_travel", "amount_anomaly", "account_takeover",
+}
+ACCEPTED_AML_PATTERNS = {"normal", "structuring"}
+ACCEPTED_BINARY_FLAGS = {0, 1}

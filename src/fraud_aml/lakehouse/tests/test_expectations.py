@@ -81,6 +81,59 @@ def test_missing_column_is_reported_for_value_expectations():
     assert "missing" in violation.detail
 
 
+# --- enum contract (bronze detection / silver enforcement) ---
+
+def test_enum_violations_fires_on_out_of_contract_channel():
+    violations = exp.enum_violations({"channel": "bogus_channel"}, "bronze")
+    assert len(violations) == 1
+    assert violations[0].column == "channel"
+    assert violations[0].expectation == "EnumDeviation"
+
+
+def test_enum_violations_passes_on_accepted_value():
+    assert exp.enum_violations({"channel": "wire_transfer"}, "bronze") == []
+
+
+def test_enum_violations_skips_absent_fields():
+    """A missing field is a completeness concern (NotNull), not an enum
+    deviation -- most callers only populate a subset of ENUM_CONTRACT columns."""
+    assert exp.enum_violations({"account_id": "ACC-1"}, "bronze") == []
+
+
+def test_enum_violations_checks_every_contract_column():
+    record = {
+        "channel": "teleport", "currency": "CAD", "merchant_category": "casino",
+        "geo_country": "ZZ", "fraud_pattern": "unknown", "aml_pattern": "unknown",
+        "is_fraud": 2, "is_aml_pattern": -1,
+    }
+    violations = exp.enum_violations(record, "bronze")
+    assert {v.column for v in violations} == set(exp.ENUM_CONTRACT.keys())
+
+
+def test_detect_bronze_deviations_flags_across_the_whole_batch():
+    records = [{"channel": "card_present"}, {"channel": "bogus"}, {"channel": "wire_transfer"}]
+    violations = exp.detect_bronze_deviations(records)
+    assert len(violations) == 1
+    assert violations[0].table == "bronze"
+
+
+def test_enforce_silver_contract_rejects_only_bad_records():
+    good = {"transaction_id": "T-1", "channel": "card_present"}
+    bad = {"transaction_id": "T-2", "channel": "bogus"}
+    accepted, rejected = exp.enforce_silver_contract([good, bad])
+    assert accepted == [good]
+    assert len(rejected) == 1
+    assert rejected[0][0] == bad
+    assert rejected[0][1][0].table == "silver"
+
+
+def test_enforce_silver_contract_accepts_everything_when_no_violations():
+    records = [{"channel": "card_present"}, {"channel": "ach_transfer"}]
+    accepted, rejected = exp.enforce_silver_contract(records)
+    assert accepted == records
+    assert rejected == []
+
+
 # --- referential integrity ---
 
 def test_orphan_aml_flag_is_reported():

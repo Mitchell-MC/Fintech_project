@@ -13,7 +13,8 @@ import pytest
 
 from fraud_aml import config
 from fraud_aml.features import FEATURE_COLUMNS, InMemoryAccountStore
-from fraud_aml.streaming.consumer import process_event
+from fraud_aml.lakehouse import tables as lake
+from fraud_aml.streaming.consumer import flush_batches, process_event
 
 BASE_TS = datetime(2024, 3, 1, 14, 30, 0)
 
@@ -147,3 +148,61 @@ def test_watchlist_hit_flags_and_alerts_regardless_of_low_model_score(store):
     assert gold["is_alert"] is True
     assert gold["aml_flags"][0]["rule_id"] == "AML-001-WATCHLIST-MATCH"
     assert "aml_flags" not in silver
+
+
+# --- flush_batches: bronze detects, silver enforces, gold stays consistent ---
+
+@pytest.fixture
+def isolated_lakehouse(tmp_path, monkeypatch):
+    monkeypatch.setattr(config, "BRONZE_TRANSACTIONS", str(tmp_path / "bronze" / "transactions"))
+    monkeypatch.setattr(config, "SILVER_TRANSACTIONS", str(tmp_path / "silver" / "transactions"))
+    monkeypatch.setattr(config, "GOLD_RECONCILED", str(tmp_path / "gold" / "fact_transaction_risk"))
+    monkeypatch.setattr(config, "GOLD_AML_FLAGS", str(tmp_path / "gold" / "aml_flags"))
+
+
+def _gold_record(txn_id, channel):
+    return {
+        "transaction_id": txn_id, "channel": channel, "fraud_score": 0.1,
+        "model_version": config.MODEL_VERSION, "is_alert": False, "aml_flags": [],
+    }
+
+
+def test_flush_batches_rejects_bad_channel_at_silver_but_keeps_it_in_bronze(isolated_lakehouse):
+    bronze_buf = [{"transaction_id": "T-BAD", "channel": "bogus_channel"}]
+    silver_buf = [{"transaction_id": "T-BAD", "channel": "bogus_channel"}]
+    gold_buf = [_gold_record("T-BAD", "bogus_channel")]
+
+    flush_batches(bronze_buf, silver_buf, gold_buf, "batch-1")
+
+    assert len(lake._read_table(config.BRONZE_TRANSACTIONS)) == 1
+    assert lake._read_table(config.SILVER_TRANSACTIONS).empty
+    assert lake.read_gold().empty
+
+
+def test_flush_batches_keeps_conforming_records_across_all_three_layers(isolated_lakehouse):
+    bronze_buf = [{"transaction_id": "T-OK", "channel": "card_present"}]
+    silver_buf = [{"transaction_id": "T-OK", "channel": "card_present"}]
+    gold_buf = [_gold_record("T-OK", "card_present")]
+
+    flush_batches(bronze_buf, silver_buf, gold_buf, "batch-1")
+
+    assert len(lake._read_table(config.BRONZE_TRANSACTIONS)) == 1
+    assert len(lake._read_table(config.SILVER_TRANSACTIONS)) == 1
+    assert len(lake.read_gold()) == 1
+
+
+def test_flush_batches_mixed_batch_only_rejects_the_bad_record(isolated_lakehouse):
+    bronze_buf = [
+        {"transaction_id": "T-OK", "channel": "card_present"},
+        {"transaction_id": "T-BAD", "channel": "bogus_channel"},
+    ]
+    silver_buf = [
+        {"transaction_id": "T-OK", "channel": "card_present"},
+        {"transaction_id": "T-BAD", "channel": "bogus_channel"},
+    ]
+    gold_buf = [_gold_record("T-OK", "card_present"), _gold_record("T-BAD", "bogus_channel")]
+
+    flush_batches(bronze_buf, silver_buf, gold_buf, "batch-1")
+
+    assert set(lake._read_table(config.SILVER_TRANSACTIONS)["transaction_id"]) == {"T-OK"}
+    assert set(lake.read_gold()["transaction_id"]) == {"T-OK"}

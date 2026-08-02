@@ -11,6 +11,9 @@ Layer contract:
     rebuild.rebuild_silver_from_bronze(). Deliberately NOT deduplicated: a
     replay is itself an ingest event, and bronze is the log of what arrived
     when, distinguished by _batch_tag/_ingested_ts. Deduplication is silver's job.
+    Fixed-cardinality fields (expectations.ENUM_CONTRACT) are checked here too,
+    but only to detect and surface drift -- an out-of-contract value still
+    lands, unmodified, since bronze's job is to record what actually arrived.
   - silver: cleaned, deduplicated, full PII (including customer_name), plus the
     exact point-in-time feature vector the model was scored on (every column in
     features.FEATURE_COLUMNS). Persisting the features here -- rather than
@@ -20,7 +23,10 @@ Layer contract:
     history through a warm state store. This is also
     the only layer the dashboard's compliance-role token-join is allowed to read
     from. Upserted on transaction_id, so it holds exactly one row per
-    transaction no matter how many times an event is replayed.
+    transaction no matter how many times an event is replayed. Enforces
+    expectations.ENUM_CONTRACT: a record with a fixed-cardinality field
+    outside its accepted set is rejected rather than merged, so bronze's
+    detected deviations never propagate downstream.
   - gold: risk-scored, PII-masked. Upserted on transaction_id; a re-score
     (e.g. under a new model_version) overwrites the prior row rather than
     accumulating a second one. customer_name is replaced with
@@ -45,6 +51,7 @@ from deltalake import DeltaTable, write_deltalake
 from deltalake.exceptions import TableNotFoundError
 
 from fraud_aml import config
+from fraud_aml.lakehouse import expectations
 
 
 def _mask_name(name: str) -> str:
@@ -117,22 +124,43 @@ def _merge(records: list, table_path: str, keys: List[str], update_on_match: boo
     merger.when_not_matched_insert_all().execute()
 
 
-def write_bronze_batch(events: list, batch_tag: str) -> None:
-    """Lands raw events unmodified, tagged with ingest metadata. Append-only."""
+def write_bronze_batch(events: list, batch_tag: str) -> List[expectations.Violation]:
+    """Lands raw events unmodified, tagged with ingest metadata. Append-only.
+
+    Also detects (without blocking) events whose fixed-cardinality fields fall
+    outside expectations.ENUM_CONTRACT. Bronze is the raw replay log of
+    whatever actually arrived -- deviations are flagged here, not rejected;
+    write_silver_batch() is where the same contract is enforced.
+
+    Returns:
+        List[expectations.Violation]: One per out-of-contract field value found
+            across the batch. Empty if every event conformed.
+    """
     now = datetime.now(timezone.utc).isoformat()
     records = [{**e, "_batch_tag": batch_tag, "_ingested_ts": now} for e in events]
     _write(records, config.BRONZE_TRANSACTIONS)
+    return expectations.detect_bronze_deviations(events)
 
 
-def write_silver_batch(events: list) -> None:
+def write_silver_batch(events: list) -> List[tuple]:
     """Cleaned layer: drops bronze's ingest-only bookkeeping fields, keeps full PII.
     This is the layer the compliance token-join resolves identity against.
+
+    Enforces expectations.ENUM_CONTRACT: a record with any fixed-cardinality
+    field outside its accepted set is rejected rather than merged, so bronze's
+    detected deviations never reach silver/gold.
+
+    Returns:
+        List[tuple]: (record, List[expectations.Violation]) pairs for every
+            rejected record. Empty if every record conformed.
     """
     records = [
         {k: v for k, v in e.items() if not k.startswith("_")}
         for e in events
     ]
-    _merge(records, config.SILVER_TRANSACTIONS, ["transaction_id"], update_on_match=True)
+    accepted, rejected = expectations.enforce_silver_contract(records)
+    _merge(accepted, config.SILVER_TRANSACTIONS, ["transaction_id"], update_on_match=True)
+    return rejected
 
 
 def write_gold_batch(enriched_events: list) -> None:

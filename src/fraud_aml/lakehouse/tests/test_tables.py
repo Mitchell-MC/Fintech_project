@@ -118,6 +118,45 @@ def test_aml_flags_persist_across_multiple_gold_batches():
     assert len(df) == 2
 
 
+# --- enum contract: bronze detects, silver enforces/rejects ---
+
+def test_write_bronze_batch_lands_deviant_event_but_flags_it():
+    """Bronze is the raw replay log -- an out-of-contract value still gets
+    written, it's just reported back to the caller."""
+    violations = lake.write_bronze_batch([_event(channel="bogus_channel")], batch_tag="batch-1")
+    df = lake._read_table(config.BRONZE_TRANSACTIONS)
+    assert len(df) == 1
+    assert df.iloc[0]["channel"] == "bogus_channel"
+    assert len(violations) == 1
+    assert violations[0].column == "channel"
+
+
+def test_write_bronze_batch_returns_no_violations_for_conforming_events():
+    assert lake.write_bronze_batch([_event()], batch_tag="batch-1") == []
+
+
+def test_write_silver_batch_rejects_deviant_record_and_reports_it():
+    rejected = lake.write_silver_batch([_event(channel="bogus_channel")])
+    df = lake._read_table(config.SILVER_TRANSACTIONS)
+    assert df.empty
+    assert len(rejected) == 1
+    assert rejected[0][0]["channel"] == "bogus_channel"
+
+
+def test_write_silver_batch_merges_conforming_records_only():
+    good = _event(transaction_id="T-GOOD", channel="card_present")
+    bad = _event(transaction_id="T-BAD", channel="bogus_channel")
+    rejected = lake.write_silver_batch([good, bad])
+    df = lake._read_table(config.SILVER_TRANSACTIONS)
+    assert list(df["transaction_id"]) == ["T-GOOD"]
+    assert len(rejected) == 1
+    assert rejected[0][0]["transaction_id"] == "T-BAD"
+
+
+def test_write_silver_batch_returns_empty_list_when_all_conform():
+    assert lake.write_silver_batch([_event()]) == []
+
+
 # --- idempotency under replay ---
 
 def test_write_bronze_batch_appends_on_replay():

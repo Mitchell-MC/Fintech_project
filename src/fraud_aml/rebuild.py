@@ -21,6 +21,7 @@ Both write through the merge-based writers in lakehouse/tables.py, so a rebuild
 is idempotent and can be re-run safely.
 """
 import json
+import sys
 from typing import List, Optional
 
 import xgboost as xgb
@@ -56,7 +57,8 @@ def rebuild_silver_from_bronze() -> int:
     the streaming consumer uses.
 
     Returns:
-        int: Number of silver rows written. 0 if bronze is empty.
+        int: Number of silver rows actually merged, excluding any rejected by
+            silver's expectations.ENUM_CONTRACT enforcement. 0 if bronze is empty.
     """
     bronze = lake.read_bronze()
     if bronze.empty:
@@ -77,8 +79,11 @@ def rebuild_silver_from_bronze() -> int:
         update_state(event, store)
         records.append({**event, **feats})
 
-    lake.write_silver_batch(records)
-    return len(records)
+    rejected = lake.write_silver_batch(records)
+    if rejected:
+        print(f"  rebuild_silver_from_bronze: rejected {len(rejected)} record(s) "
+              "failing the enum contract", file=sys.stderr)
+    return len(records) - len(rejected)
 
 
 def rebuild_gold_from_silver(

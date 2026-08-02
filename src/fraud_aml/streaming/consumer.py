@@ -90,13 +90,34 @@ def process_event(event: dict, model, watchlist_names: set, store: RedisAccountS
 
 
 def flush_batches(bronze_buf, silver_buf, gold_buf, batch_tag):
+    """Writes one micro-batch through bronze -> silver -> gold.
+
+    Bronze lands every event and only flags fixed-cardinality deviations;
+    silver enforces the same contract and rejects non-conforming records. Any
+    transaction rejected at silver is also dropped from gold_buf before the
+    gold write, so gold never holds a risk score for a transaction the
+    compliance token-join can't resolve back to silver.
+    """
     if not bronze_buf:
         return
-    lake.write_bronze_batch(bronze_buf, batch_tag)
-    lake.write_silver_batch(silver_buf)
+
+    deviations = lake.write_bronze_batch(bronze_buf, batch_tag)
+    for v in deviations:
+        print(f"  bronze deviation [{batch_tag}]: {v}", file=sys.stderr)
+
+    rejected = lake.write_silver_batch(silver_buf)
+    if rejected:
+        rejected_ids = {record["transaction_id"] for record, _ in rejected}
+        gold_buf[:] = [g for g in gold_buf if g["transaction_id"] not in rejected_ids]
+        for record, violations in rejected:
+            reasons = "; ".join(str(v) for v in violations)
+            print(f"  silver rejected {record.get('transaction_id')} [{batch_tag}]: {reasons}",
+                  file=sys.stderr)
+
     lake.write_gold_batch(gold_buf)
     print(f"  flushed batch '{batch_tag}': {len(bronze_buf)} records "
-          f"({sum(1 for g in gold_buf if g.get('is_alert'))} alerts)")
+          f"({sum(1 for g in gold_buf if g.get('is_alert'))} alerts, "
+          f"{len(rejected)} rejected)")
     bronze_buf.clear()
     silver_buf.clear()
     gold_buf.clear()

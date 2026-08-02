@@ -10,12 +10,11 @@ written by that function. This validates the table as found.
 Run via tools/validate_lakehouse.py.
 """
 from dataclasses import dataclass
-from typing import List, Optional
+from typing import List, Optional, Tuple
 
 import pandas as pd
 
 from fraud_aml import config
-from fraud_aml.lakehouse import tables as lake
 
 
 @dataclass(frozen=True)
@@ -128,6 +127,84 @@ AML_FLAGS_EXPECTATIONS = {
     "rule_version": NotNull(),
 }
 
+# --- fixed-cardinality (enum) contract, enforced at the bronze -> silver boundary ---
+#
+# Bronze detects: write_bronze_batch() flags any event whose value falls
+# outside these sets, but lands it unmodified -- bronze is the append-only
+# log of whatever actually arrived (see tables.py's layer contract docstring).
+# Silver enforces: write_silver_batch() runs the same check and rejects the
+# record instead of merging it, so a bad enum value never reaches silver/gold.
+ENUM_CONTRACT = {
+    "channel": config.ACCEPTED_CHANNELS,
+    "currency": config.ACCEPTED_CURRENCIES,
+    "merchant_category": config.ACCEPTED_MERCHANT_CATEGORIES,
+    "geo_country": config.ACCEPTED_GEO_COUNTRIES,
+    "fraud_pattern": config.ACCEPTED_FRAUD_PATTERNS,
+    "aml_pattern": config.ACCEPTED_AML_PATTERNS,
+    "is_fraud": config.ACCEPTED_BINARY_FLAGS,
+    "is_aml_pattern": config.ACCEPTED_BINARY_FLAGS,
+}
+
+
+def enum_violations(record: dict, table: str) -> List[Violation]:
+    """Checks one record's fixed-cardinality fields against ENUM_CONTRACT.
+
+    A field absent from the record is skipped: this is a value check, not a
+    completeness check (NotNull covers required-column completeness).
+
+    Args:
+        record (dict): One event/row, e.g. a bronze or silver record.
+        table (str): Table name, used in violation messages.
+
+    Returns:
+        List[Violation]: One per field whose value is outside its accepted set.
+    """
+    violations = []
+    for column, accepted in ENUM_CONTRACT.items():
+        value = record.get(column)
+        if value is not None and value not in accepted:
+            violations.append(Violation(
+                table, column, "EnumDeviation", f"value {value!r} not in {sorted(accepted)}"
+            ))
+    return violations
+
+
+def detect_bronze_deviations(records: list) -> List[Violation]:
+    """Flags out-of-contract values across a bronze batch without blocking the
+    write. See ENUM_CONTRACT.
+
+    Args:
+        records (list): Raw event dicts about to land in bronze.
+
+    Returns:
+        List[Violation]: One per out-of-contract field value found, across all records.
+    """
+    violations = []
+    for record in records:
+        violations.extend(enum_violations(record, "bronze"))
+    return violations
+
+
+def enforce_silver_contract(records: list) -> Tuple[list, List[Tuple[dict, List[Violation]]]]:
+    """Partitions a silver-bound batch against ENUM_CONTRACT.
+
+    Args:
+        records (list): Cleaned event dicts about to be merged into silver.
+
+    Returns:
+        Tuple[list, List[Tuple[dict, List[Violation]]]]: (accepted records,
+            rejected (record, violations) pairs). A rejected record is never
+            passed to the silver merge.
+    """
+    accepted, rejected = [], []
+    for record in records:
+        violations = enum_violations(record, "silver")
+        if violations:
+            rejected.append((record, violations))
+        else:
+            accepted.append(record)
+    return accepted, rejected
+
 
 def check_expectations(df: pd.DataFrame, expectations: dict, table: str) -> List[Violation]:
     """Applies an expectation set to a table.
@@ -181,6 +258,8 @@ def validate_lakehouse() -> List[Violation]:
     Returns:
         List[Violation]: All violations found, across every table.
     """
+    from fraud_aml.lakehouse import tables as lake  # local: tables imports this module for ENUM_CONTRACT
+
     silver = lake.read_silver()
     gold = lake.read_gold()
     flags = lake.read_aml_flags()
